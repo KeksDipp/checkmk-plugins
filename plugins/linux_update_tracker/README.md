@@ -122,7 +122,7 @@ bake and deploy the agents.
    ```ini
    REFRESH=auto            # auto | always | never
    REFRESH_MAX_AGE=43200   # auto: refresh if the index is older (seconds)
-   CMD_TIMEOUT=600         # timeout per package manager call (seconds)
+   CMD_TIMEOUT=600         # timeout per package manager call (seconds, at least 1)
    LOCK_TIMEOUT=120        # wait for a package manager lock (seconds)
    ```
 
@@ -135,10 +135,22 @@ up to a few minutes). To test the plugin by hand, run it as root:
 /usr/lib/check_mk_agent/plugins/14400/linux_update_tracker
 ```
 
+### Updating from a beta
+
+The 1.0.0 checks work with the agent plugin of 1.0.0-beta.1, so you don't have to replace the
+script on every host at once. The new script reads the existing state file, first-seen
+timestamps are kept.
+
 ## Notes
 
 - Requires `bash`, `awk`, GNU `coreutils` (`timeout`, `date -f`) and the package manager itself.
-  `flock` is used if available.
+  `flock` (util-linux) is used if available to keep parallel runs apart.
+- On APT systems the plugin runs `needrestart -b` (batch mode) as root to list services that need
+  a restart. Keep `needrestart` up to date from your distribution's security updates
+  (CVE-2024-48990 and related issues are fixed there).
+- The index refresh never accepts a new repository signing key (`dnf`/`yum makecache` without
+  `-y`): import new keys yourself.
+- Credentials in repository URLs (`https://user:password@…`) are masked in error messages.
 - It does not conflict with Checkmk's built-in `apt`, `yum` and `zypper` checks (different section and
   service names), but you usually only want one of them.
 - APT has no advisory data, so APT updates are either *Security* (from a security suite) or

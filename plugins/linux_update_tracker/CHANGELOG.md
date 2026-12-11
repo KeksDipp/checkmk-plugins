@@ -1,5 +1,27 @@
 # Changelog – linux_update_tracker
 
+## 1.0.0 – 2026-12-11
+
+First stable release. Hardening after a security review:
+
+- Index refresh: `dnf`/`yum makecache` run without `-y`, a new repository signing key is never
+  accepted by the monitoring
+- Every package manager call has a time limit (also `rpm`, `dpkg-query`, `apt-mark`,
+  `--version`); `CMD_TIMEOUT=0` (no limit) is not accepted anymore
+- Zypper: the lock timeout applies to every call, not only to the refresh
+- `dnf check`/`yum check`: errors (e.g. a lock) are reported as an error of the failures
+  service instead of a broken package named "Error:"; dnf versions without `check` are skipped
+- An unreadable date in the package history is reported instead of silently dropping the
+  history
+- APT index age: only the stamps of successful updates count (`lists/partial` changes on failed
+  updates too)
+- Reboot (RPM): package names from `needs-restarting.d` / `needreboot` are validated;
+  `/usr/etc/zypp/needreboot` is read as well
+- `/etc/os-release` is parsed instead of sourced; credentials in repository URLs are masked in
+  error messages; the state lock is not inherited by child processes
+- Checks: deeply nested or negative values in the agent output no longer crash the parser
+- The checks stay compatible with the agent plugin of 1.0.0-beta.1
+
 ## 1.0.0-beta.1 – 2026-11-15
 
 - First release: services *Linux Updates pending*, *Linux Update reboot* and

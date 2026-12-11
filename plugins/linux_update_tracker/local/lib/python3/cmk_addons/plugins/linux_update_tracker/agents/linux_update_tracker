@@ -17,7 +17,7 @@
 #   LOCK_TIMEOUT=120            wait this long for a package manager lock (seconds)
 # Output: section <<<linux_update_tracker:sep(0)>>>, one JSON object per line.
 
-PLUGIN_VERSION="1.0.0-beta.1"
+PLUGIN_VERSION="1.0.0"
 
 export LC_ALL=C LANG=C
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -42,17 +42,21 @@ if [ -r "$CONFIG_FILE" ]; then
         value=${value//[[:space:]\"\']/}
         case "$key" in
             REFRESH) [[ $value =~ ^(auto|always|never)$ ]] && REFRESH=$value ;;
-            REFRESH_MAX_AGE | CMD_TIMEOUT | LOCK_TIMEOUT)
+            REFRESH_MAX_AGE | LOCK_TIMEOUT)
                 [[ $value =~ ^[0-9]{1,7}$ ]] && printf -v "$key" '%s' "$value" ;;
+            # "timeout 0" would mean no time limit at all
+            CMD_TIMEOUT) [[ $value =~ ^[1-9][0-9]{0,6}$ ]] && CMD_TIMEOUT=$value ;;
         esac
     done <"$CONFIG_FILE"
 fi
+export ZYPP_LOCK_TIMEOUT=$LOCK_TIMEOUT # every zypper call waits for the lock, not only refresh
 
 NOW=$(date +%s)
 TMPD=$(mktemp -d "${TMPDIR:-/tmp}/linux_update_tracker.XXXXXX") || exit 1
 trap 'rm -rf "$TMPD"' EXIT
 
-run() { timeout --kill-after=10 "$CMD_TIMEOUT" "$@"; }
+# fd 9 holds the state lock: children must not inherit it (a daemon would keep the lock)
+run() { timeout --kill-after=10 "$CMD_TIMEOUT" "$@" 9>&-; }
 # run_list FILE CMD...: CMD with the lines of FILE as extra arguments, 200 per call
 # (no xargs: it cannot call the run() function and is missing in minimal images)
 run_list() {
@@ -91,7 +95,10 @@ json_arr() {
     done
     printf ']'
 }
-first_line() { grep -m1 -E "${2:-.}" "$1" 2>/dev/null | cut -c1-300; }
+# first matching line, credentials in URLs (scheme://user:pass@host) masked
+first_line() {
+    grep -m1 -E "${2:-.}" "$1" 2>/dev/null | sed -E 's#(://)[^/@[:space:]]+@#\1***@#g' | cut -c1-300
+}
 
 # --- state ---------------------------------------------------------------------------------
 # TSV: "search_ok <ts>", "refresh_ok <ts>", "reboot <ts>",
@@ -112,7 +119,18 @@ fi
 
 # --- environment ------------------------------------------------------------------------
 
-DISTRO=$( (. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-$NAME}") )
+# os-release is parsed, never sourced
+os_release() {
+    local v
+    v=$(sed -n "s/^$1=//p" /etc/os-release 2>/dev/null | head -1)
+    case $v in
+        \"*\") v=${v:1:${#v}-2}; v=$(sed -E 's/\\(.)/\1/g' <<<"$v") ;;
+        \'*\') v=${v:1:${#v}-2} ;;
+    esac
+    printf '%s' "$v"
+}
+DISTRO=$(os_release PRETTY_NAME)
+[ -z "$DISTRO" ] && DISTRO=$(os_release NAME)
 IN_CONTAINER=0
 if { command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt -cq; } ||
     [ -f /.dockerenv ] || [ -f /run/.containerenv ] ||
@@ -136,10 +154,10 @@ elif command -v yum >/dev/null 2>&1; then
 fi
 DNF=$MANAGER
 case $MANAGER in
-    apt) MANAGER_VERSION=$(apt-get --version 2>/dev/null | head -1 | awk '{print $2}') ;;
-    dnf5) MANAGER_VERSION=$(dnf5 --version 2>/dev/null | head -1 | awk '{print $NF}') ;;
-    dnf | yum) MANAGER_VERSION=$($MANAGER --version 2>/dev/null | head -1) ;;
-    zypper) MANAGER_VERSION=$(zypper --version 2>/dev/null | awk '{print $2}') ;;
+    apt) MANAGER_VERSION=$(run apt-get --version 2>/dev/null | head -1 | awk '{print $2}') ;;
+    dnf5) MANAGER_VERSION=$(run dnf5 --version 2>/dev/null | head -1 | awk '{print $NF}') ;;
+    dnf | yum) MANAGER_VERSION=$(run "$MANAGER" --version 2>/dev/null | head -1) ;;
+    zypper) MANAGER_VERSION=$(run zypper --version 2>/dev/null | awk '{print $2}') ;;
     *) MANAGER_VERSION="" ;;
 esac
 
@@ -147,10 +165,8 @@ esac
 
 index_mtime() {
     case $MANAGER in
-        apt)
-            mtime /var/lib/apt/periodic/update-success-stamp /var/lib/apt/periodic/update-stamp \
-                /var/lib/apt/lists/partial
-            ;;
+        # only stamps written after a successful update (lists/partial changes on failures too)
+        apt) mtime /var/lib/apt/periodic/update-success-stamp /var/lib/apt/periodic/update-stamp ;;
         dnf) mtime /var/cache/dnf/*/repodata/repomd.xml ;;
         dnf5) mtime /var/cache/libdnf5/*/repodata/repomd.xml ;;
         yum) mtime /var/cache/yum/*/*/*/repomd.xml /var/cache/yum/*/repomd.xml ;;
@@ -179,9 +195,10 @@ if [ $REFRESH_ATTEMPTED = 1 ]; then
             # apt-get update exits 0 when single repositories fail, they only print W:/E:
             [ $rc = 0 ] && grep -qE '^(E:|W: (Failed to fetch|Some index files))' "$out" && rc=1
             ;;
-        dnf | dnf5) run "$DNF" -q -y makecache --refresh >"$out" 2>&1; rc=$? ;;
-        yum) { run yum -q clean expire-cache && run yum -q -y makecache fast; } >"$out" 2>&1; rc=$? ;;
-        zypper) ZYPP_LOCK_TIMEOUT=$LOCK_TIMEOUT run zypper -n -q refresh >"$out" 2>&1; rc=$? ;;
+        # no -y: a new repository signing key must never be accepted by the monitoring
+        dnf | dnf5) run "$DNF" -q makecache --refresh >"$out" 2>&1; rc=$? ;;
+        yum) { run yum -q clean expire-cache && run yum -q makecache fast; } >"$out" 2>&1; rc=$? ;;
+        zypper) run zypper -n -q refresh >"$out" 2>&1; rc=$? ;;
     esac
     NOW=$(date +%s) # the refresh can take minutes
     if [ "$rc" = 0 ]; then
@@ -222,8 +239,9 @@ search_apt() {
         search_failed $rc "$TMPD/apt.list"
         return
     fi
-    apt-mark showhold >"$TMPD/apt.hold" 2>/dev/null
-    awk '/\[upgradable from: /' "$TMPD/apt.list" | cut -d/ -f1 | sort -u >"$TMPD/apt.names"
+    run apt-mark showhold >"$TMPD/apt.hold" 2>/dev/null
+    awk '/\[upgradable from: /' "$TMPD/apt.list" | cut -d/ -f1 | grep -E '^[[:alnum:]]' |
+        sort -u >"$TMPD/apt.names"
     if [ -s "$TMPD/apt.names" ]; then
         # phased updates (Ubuntu): candidate version line carries "(phased NN%)"
         run_list "$TMPD/apt.names" apt-cache policy 2>/dev/null | awk '
@@ -315,7 +333,7 @@ advisories_rpm() {
 }
 
 installed_rpm() { # name|arch|evr, highest version last
-    rpm -qa --qf '%{NAME}|%{ARCH}|%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\n' 2>/dev/null |
+    run rpm -qa --qf '%{NAME}|%{ARCH}|%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\n' 2>/dev/null |
         sort -t'|' -k1,1 -k2,2 -k3,3V >"$TMPD/rpm.installed"
 }
 
@@ -422,7 +440,7 @@ search_zypper() {
     ' >"$TMPD/zy.patches"
     : >"$TMPD/adv.tsv"
     if [ -s "$TMPD/zy.patches" ]; then
-        cut -f1 "$TMPD/zy.patches" >"$TMPD/zy.names"
+        cut -f1 "$TMPD/zy.patches" | grep -E '^[[:alnum:]]' >"$TMPD/zy.names"
         run_list "$TMPD/zy.names" zypper -n -q --no-refresh info -t patch 2>/dev/null |
             awk -v pf="$TMPD/zy.patches" '
             BEGIN { while ((getline l < pf) > 0) { split(l, a, "\t"); C[a[1]] = a[2]; S[a[1]] = a[3]; D[a[1]] = a[4] } }
@@ -513,11 +531,12 @@ fi
 if [ "$MANAGER" != apt ] && command -v rpm >/dev/null 2>&1; then
     core="kernel kernel-core kernel-rt kernel-default glibc linux-firmware systemd udev dbus dbus-broker dbus-daemon microcode_ctl ucode-intel ucode-amd"
     [ $IN_CONTAINER = 1 ] && core="glibc systemd dbus dbus-broker dbus-daemon"
-    for f in /etc/dnf/plugins/needs-restarting.d/*.conf /etc/zypp/needreboot; do
+    for f in /etc/dnf/plugins/needs-restarting.d/*.conf /etc/zypp/needreboot /usr/etc/zypp/needreboot; do
         core="$core $(grep -vE '^[[:space:]]*(#|$)' "$f" 2>/dev/null | tr '\n' ' ')"
     done
-    # shellcheck disable=SC2086
-    newer=$(rpm -q --qf '%{NAME} %{INSTALLTIME}\n' $core 2>/dev/null |
+    # only plain package names: no options, no globbing
+    mapfile -t core_names < <(tr ' \t' '\n\n' <<<"$core" | grep -E '^[[:alnum:]][[:alnum:]._+-]*$' | sort -u)
+    newer=$(run rpm -q --qf '%{NAME} %{INSTALLTIME}\n' "${core_names[@]}" 2>/dev/null |
         awk -v b="$BOOT_TIME" 'NF == 2 && $2 ~ /^[0-9]+$/ && $2 > b + 60')
     if [ -n "$newer" ]; then
         mapfile -t names < <(awk '{print $1}' <<<"$newer" | sort -u)
@@ -545,7 +564,7 @@ elif [ "$MANAGER" = dnf ] || [ "$MANAGER" = dnf5 ] || [ "$MANAGER" = yum ]; then
     nr=""
     if [ "$MANAGER" = yum ]; then
         command -v needs-restarting >/dev/null 2>&1 && nr="needs-restarting"
-    elif "$DNF" -q -C needs-restarting --help >/dev/null 2>&1; then
+    elif run "$DNF" -q -C needs-restarting --help >/dev/null 2>&1; then
         nr="$DNF -q -C needs-restarting"
     fi
     # shellcheck disable=SC2086
@@ -572,7 +591,7 @@ fi
 # --- history (failed transactions) and broken packages -----------------------------------
 # history.tsv: date result command packages(space separated names) error
 
-HISTORY_SUPPORTED=0 HISTORY_ERROR="" BROKEN_SUPPORTED=0
+HISTORY_SUPPORTED=0 HISTORY_ERROR="" BROKEN_SUPPORTED=0 BROKEN_ERROR=""
 CUTOFF=$((NOW - HISTORY_DAYS * 86400))
 : >"$TMPD/history.tsv"
 : >"$TMPD/broken.tsv"
@@ -607,7 +626,10 @@ history_apt() {
     ' >"$TMPD/apt.hist"
     [ -s "$TMPD/apt.hist" ] || return
     cut -f1 "$TMPD/apt.hist" | date -f - +%s 2>/dev/null >"$TMPD/apt.hist.epoch"
-    [ "$(wc -l <"$TMPD/apt.hist.epoch")" = "$(wc -l <"$TMPD/apt.hist")" ] || return
+    if [ "$(wc -l <"$TMPD/apt.hist.epoch")" != "$(wc -l <"$TMPD/apt.hist")" ]; then
+        HISTORY_ERROR="unreadable date in /var/log/apt/history.log"
+        return
+    fi
     # A transaction without End-Date is aborted unless it is the last one (may still run)
     paste "$TMPD/apt.hist.epoch" "$TMPD/apt.hist" | awk -F'\t' -v OFS='\t' -v cut="$CUTOFF" '
         { L[NR] = $0 } END { for (i = 1; i <= NR; i++) { split(L[i], a, "\t")
@@ -631,7 +653,10 @@ history_rpm() {
         print $1 "\t" substr($0, RSTART, RLENGTH) }' "$TMPD/hl.out" | head -n "$MAX_HISTORY" >"$TMPD/hl.ids"
     [ -s "$TMPD/hl.ids" ] || return
     cut -f2 "$TMPD/hl.ids" | date -f - +%s 2>/dev/null >"$TMPD/hl.epoch"
-    [ "$(wc -l <"$TMPD/hl.epoch")" = "$(wc -l <"$TMPD/hl.ids")" ] || return
+    if [ "$(wc -l <"$TMPD/hl.epoch")" != "$(wc -l <"$TMPD/hl.ids")" ]; then
+        HISTORY_ERROR="unreadable date in '$m history list'"
+        return
+    fi
     mapfile -t ids < <(paste "$TMPD/hl.ids" "$TMPD/hl.epoch" | awk -F'\t' -v c="$CUTOFF" '$3 >= c {print $1 "\t" $3}')
     for id in "${ids[@]}"; do
         run "$m" -q -C history info "${id%%	*}" 2>/dev/null | awk -v OFS='\t' -v ts="${id##*	}" '
@@ -653,19 +678,35 @@ history_rpm() {
 
 broken_apt() {
     BROKEN_SUPPORTED=1
-    dpkg-query -W -f='${Package}:${Architecture}\t${db:Status-Abbrev}\n' 2>/dev/null |
+    run dpkg-query -W -f='${Package}:${Architecture}\t${db:Status-Abbrev}\n' 2>/dev/null |
         awk -F'\t' '{ s = $2; if (substr(s, 2, 1) ~ /[UFHWt]/ || substr(s, 3, 1) == "R") print $1 "\t" s }' |
         head -100 >"$TMPD/broken.tsv"
 }
 
 broken_rpm() {
+    local rc err
     BROKEN_SUPPORTED=1
     if [ "$MANAGER" = yum ]; then
         run yum -q -C check >"$TMPD/chk.out" 2>&1
     else
         run "$DNF" -q -C check >"$TMPD/chk.out" 2>&1
     fi
-    grep -vE '^(Loaded plugins|check all|$)' "$TMPD/chk.out" | head -100 |
+    rc=$?
+    if [ $rc = 124 ]; then
+        BROKEN_ERROR="timeout after ${CMD_TIMEOUT}s"
+        return
+    fi
+    # "Error: Check discovered N problem(s)" only sums up the problems listed above it
+    if grep -qiE '^(Unknown argument|No such command|Command line error)' "$TMPD/chk.out"; then
+        BROKEN_SUPPORTED=0 # this dnf has no "check"
+        return
+    fi
+    err=$(grep -vE '^Error: Check discovered' "$TMPD/chk.out" | first_line /dev/stdin '^(Error|Failed|Problem)')
+    if [ -n "$err" ]; then
+        BROKEN_ERROR=$err
+        return
+    fi
+    grep -vE '^(Loaded plugins|check all|Error: Check discovered|$)' "$TMPD/chk.out" | head -100 |
         awk '{ print $1 "\t" $0 }' >"$TMPD/broken.tsv"
 }
 
@@ -700,14 +741,14 @@ awk -F'\t' -v OFS='\t' -v now="$NOW" -v ok="$SEARCH_OK" -v old="$TMPD/state.old"
     }' "$PENDING"
 
 echo "<<<linux_update_tracker:sep(0)>>>"
-printf '{"type":"meta","plugin_version":%s,"now":%s,"manager":%s,"manager_version":%s,"distro":%s,"in_container":%s,"refresh_mode":%s,"refresh_attempted":%s,"refresh_ok":%s,"refresh_error":%s,"last_refresh":%s,"search_ok":%s,"error":%s,"last_success":%s,"history_supported":%s,"history_error":%s,"broken_supported":%s,"state_ok":%s}\n' \
+printf '{"type":"meta","plugin_version":%s,"now":%s,"manager":%s,"manager_version":%s,"distro":%s,"in_container":%s,"refresh_mode":%s,"refresh_attempted":%s,"refresh_ok":%s,"refresh_error":%s,"last_refresh":%s,"search_ok":%s,"error":%s,"last_success":%s,"history_supported":%s,"history_error":%s,"broken_supported":%s,"broken_error":%s,"state_ok":%s}\n' \
     "$(json_str "$PLUGIN_VERSION")" "$NOW" "$(json_str "$MANAGER")" "$(json_str_or_null "$MANAGER_VERSION")" \
     "$(json_str_or_null "$DISTRO")" "$(json_bool $IN_CONTAINER)" "$(json_str "$REFRESH")" \
     "$(json_bool $REFRESH_ATTEMPTED)" "$(case $REFRESH_OK in 1) echo true ;; 0) echo false ;; *) echo null ;; esac)" \
     "$(json_str_or_null "$REFRESH_ERROR")" "$(json_int_or_null "$LAST_REFRESH")" "$(json_bool $SEARCH_OK)" \
     "$(json_str_or_null "$SEARCH_ERROR")" "$(json_int_or_null "$LAST_SUCCESS")" \
     "$(json_bool $HISTORY_SUPPORTED)" "$(json_str_or_null "$HISTORY_ERROR")" "$(json_bool $BROKEN_SUPPORTED)" \
-    "$(json_bool $STATE_LOCK_OK)"
+    "$(json_str_or_null "$BROKEN_ERROR")" "$(json_bool $STATE_LOCK_OK)"
 [ -s "$TMPD/pending.json" ] && cat "$TMPD/pending.json"
 printf '{"type":"reboot","required":%s,"since":%s,"sources":%s,"details":%s,"packages":%s,"running_kernel":%s,"latest_kernel":%s,"boot_time":%s,"services":%s,"services_checked":%s}\n' \
     "$(json_bool $REBOOT_REQUIRED)" "$(json_int_or_null "$REBOOT_SINCE")" "$(json_arr "${REBOOT_SOURCES[@]}")" \

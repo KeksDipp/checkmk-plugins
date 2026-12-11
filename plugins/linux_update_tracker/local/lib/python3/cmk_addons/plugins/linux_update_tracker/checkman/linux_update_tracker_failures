@@ -11,7 +11,8 @@ description:
  in progress is not counted.
 
  Also shows broken packages (half-installed or half-configured packages,
- problems reported by {dnf check}), default {WARN}.
+ problems reported by {dnf check}), default {WARN}. If the check for broken
+ packages fails (e.g. the package database is locked), the service is {UNKNOWN}.
 
 discovery:
  One service is created if the package manager history or the broken package

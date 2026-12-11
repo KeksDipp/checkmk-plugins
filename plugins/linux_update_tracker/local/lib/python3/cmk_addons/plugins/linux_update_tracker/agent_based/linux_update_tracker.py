@@ -115,8 +115,8 @@ def _int_or_none(value: object) -> int | None:
         number = int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError, OverflowError):
         return None
-    # beyond any sensible timestamp or count: treat as garbage (render.datetime would crash)
-    return number if abs(number) < 10**11 else None
+    # negative or beyond any sensible timestamp or count: garbage (render.datetime would crash)
+    return number if 0 <= number < 10**11 else None
 
 
 def _str(value: object) -> str:
@@ -137,6 +137,7 @@ def _clean_meta(data: Mapping[str, Any]) -> dict[str, Any]:
         "error",
         "refresh_error",
         "history_error",
+        "broken_error",
         "plugin_version",
         "manager",
         "manager_version",
@@ -172,7 +173,7 @@ def parse_linux_update_tracker(string_table: StringTable) -> Section | None:
             continue
         try:
             data = json.loads(line[0])
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):  # JSONDecodeError is a ValueError
             continue
         if not isinstance(data, dict):
             continue
@@ -675,7 +676,11 @@ def check_linux_update_tracker_failures(params: Mapping[str, Any], section: Sect
                 state=State.UNKNOWN, summary=f"Reading the package history failed: {history_error}"
             )
 
-    if meta.get("broken_supported"):
+    if broken_error := meta.get("broken_error"):
+        yield Result(
+            state=State.UNKNOWN, summary=f"Checking for broken packages failed: {broken_error}"
+        )
+    elif meta.get("broken_supported"):
         broken = section.broken
         yield Metric("linux_update_broken", len(broken))
         if broken:
