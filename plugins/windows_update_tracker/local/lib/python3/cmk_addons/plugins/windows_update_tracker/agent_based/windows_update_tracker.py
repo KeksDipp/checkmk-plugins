@@ -49,6 +49,46 @@ CLASSIFICATION_TITLES = {
     "other": "Other",
 }
 
+_DISM_HINT = "run DISM /Online /Cleanup-Image /RestoreHealth and sfc /scannow"
+
+# Frequent Windows Update / servicing stack (CBS) error codes -> short explanation
+HRESULT_TEXTS = {
+    "0x80073712": f"component store is corrupted, {_DISM_HINT}",
+    "0x800F0831": f"component store is corrupted (missing package), {_DISM_HINT}",
+    "0x800F081F": f"source files for the repair are missing, {_DISM_HINT}",
+    "0x800F0922": (
+        "servicing stack could not install the update (e.g. System Reserved partition full)"
+    ),
+    "0x80070422": "Windows Update service is disabled",
+    "0x8024001E": "Windows Update service was stopped during the operation",
+    "0x8024002E": "access to Windows Update is disabled by policy",
+    "0x80240016": "another installation is in progress",
+    "0x80004004": "operation was aborted",
+    "0x8024402C": "update server name could not be resolved (DNS/proxy)",
+    "0x80072EE2": "connection to the update server timed out",
+    "0x80072EFD": "could not connect to the update server",
+    "0x80240438": "update server is not reachable",
+    "0x80244017": "update server denied access (HTTP 401)",
+    "0x80244019": "update server returned HTTP 404 (check the WSUS URL)",
+    "0x80244022": "update server is unavailable (HTTP 503)",
+}
+
+
+def _norm_hresult(code: str) -> str:
+    code = code.strip()
+    return "0x" + code[2:].upper() if code[:2].lower() == "0x" else code.upper()
+
+
+def hresult_text(hresult: str | None) -> str:
+    """'0x80073712 (component store is corrupted, ...)' or the bare code."""
+    if not hresult:
+        return ""
+    code = hresult.strip()
+    if text := HRESULT_TEXTS.get(_norm_hresult(code)):
+        return f"{code} ({text})"
+    return code
+
+
 DEFENDER_PLATFORM_REGEXES = [r"\bKB4052623\b", r"antimalware platform"]
 MSRT_REGEXES = [r"\bKB890830\b", r"Malicious Software Removal Tool"]
 
@@ -123,6 +163,11 @@ def _clean_meta(data: Mapping[str, Any]) -> dict[str, Any]:
     for key in ("error", "hresult", "source", "wu_start_type", "history_error", "plugin_version"):
         meta[key] = _str_or_none(meta.get(key))
     meta["search_ok"] = meta.get("search_ok") is True
+    meta["search_aborted"] = meta.get("search_aborted") is True
+    tiw = meta.get("tiworker")
+    meta["tiworker"] = tiw if isinstance(tiw, dict) else None
+    for key in ("skipped_updates", "skipped_history", "search_timeout"):
+        meta[key] = _int_or_none(meta.get(key)) or 0
     return meta
 
 
@@ -284,6 +329,21 @@ def _fmt_age(seconds: float | None) -> str:
     return render.timespan(max(seconds, 0))
 
 
+def _tiworker_text(meta: Mapping[str, Any], now: float) -> str:
+    """', TiWorker running for 3 hours 12 minutes (CPU 2 hours 40 minutes)' or ''."""
+    tiw = meta.get("tiworker")
+    if not tiw or tiw.get("running") is not True:
+        return ""
+    text = ", TiWorker running"
+    if (started := _int_or_none(tiw.get("started"))) is not None:
+        text += f" for {render.timespan(max(now - started, 0))}"
+    if (cpu := _int_or_none(tiw.get("cpu_seconds"))) is not None:
+        text += f" (CPU {render.timespan(cpu)})"
+    if (procs := _int_or_none(tiw.get("processes"))) and procs > 1:
+        text += f", {procs} processes"
+    return text
+
+
 # ---------------------------------------------------------------------------
 # Service 1: pending updates
 # ---------------------------------------------------------------------------
@@ -301,10 +361,17 @@ def check_windows_update_tracker(params: Mapping[str, Any], section: Section) ->
     if not meta.get("search_ok"):
         err = meta.get("error") or "unknown error"
         hres = meta.get("hresult") or ""
-        hres = f" ({hres})" if hres and hres not in err else ""
+        if hres and hres not in err:
+            hres = f" ({hresult_text(hres)})"
+        elif (code := re.search(r"0x[0-9A-Fa-f]{8}", err)) and _norm_hresult(
+            code.group(0)
+        ) in HRESULT_TEXTS:
+            hres = f" - {hresult_text(code.group(0))}"
+        else:
+            hres = ""
         yield Result(
             state=State(params.get("search_error_state", 1)),
-            summary=f"Windows Update search failed: {err}{hres}",
+            summary=f"Windows Update search failed: {err}{hres}{_tiworker_text(meta, now)}",
         )
     if (last_success := _int_or_none(meta.get("last_success"))) is not None:
         yield from check_levels(
@@ -387,6 +454,11 @@ def check_windows_update_tracker(params: Mapping[str, Any], section: Section) ->
     yield Metric("windows_updates_oldest_age", oldest_age or 0.0)
     yield Metric("windows_updates_filtered", len(filtered))
 
+    if skipped := meta.get("skipped_updates"):
+        yield Result(
+            state=State.OK,
+            summary=f"{skipped} update{'s' if skipped != 1 else ''} could not be read (skipped)",
+        )
     if source := meta.get("source"):
         yield Result(state=State.OK, notice=f"Update source: {source}")
     if (start_type := meta.get("wu_start_type")) == "Disabled":
@@ -541,6 +613,7 @@ def check_windows_update_tracker_failures(
             yield Result(
                 state=State.UNKNOWN, summary=f"Reading update history failed: {history_error}"
             )
+        yield from _skipped_history(section)
         return
 
     labels = sorted({(", ".join(e.kb) if e.kb else e.title[:60]) for e in failures})
@@ -551,10 +624,22 @@ def check_windows_update_tracker_failures(
     )
     if hidden := _hidden_text(resolved, not_pending):
         yield Result(state=State.OK, notice=f"Ignored: {hidden}")
+    yield from _skipped_history(section)
     for e in sorted(failures, key=lambda x: x.date, reverse=True):
         yield Result(
             state=State.OK,
-            notice=f"{render.datetime(e.date)}: {e.title} - {e.result} ({e.hresult})",
+            notice=f"{render.datetime(e.date)}: {e.title} - {e.result} ({hresult_text(e.hresult)})",
+        )
+
+
+def _skipped_history(section: Section) -> CheckResult:
+    if skipped := section.meta.get("skipped_history"):
+        yield Result(
+            state=State.OK,
+            notice=(
+                f"{skipped} history entr{'ies' if skipped != 1 else 'y'} "
+                "could not be read (skipped)"
+            ),
         )
 
 

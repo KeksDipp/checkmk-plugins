@@ -20,6 +20,12 @@
               cache_age: 14400
               timeout: 600
 
+    The plugin aborts its own search after a search timeout (default 480 s, i.e. 80 % of
+    the 600 s agent timeout), so a hanging search does not keep Windows Update busy.
+    The Agent Bakery writes the matching value to windows_update_tracker.cfg in the agent
+    config directory (search_timeout=<seconds>). With a manually set agent timeout
+    below 600 s, create this file by hand with a lower value.
+
     State (first-seen timestamps, reboot-pending-since, last successful search) is
     kept in %ProgramData%\checkmk\agent\state\windows_update_tracker.json.
 
@@ -30,12 +36,26 @@
 #>
 
 $ErrorActionPreference = 'Stop'
-$PluginVersion = '1.0.0'
+$PluginVersion = '1.0.1'
 $HistoryDays = 30
 $HistoryMaxEntries = 300
+$SearchTimeout = 480
 
 $StateDir = if ($env:MK_STATEDIR) { $env:MK_STATEDIR } else { Join-Path $env:ProgramData 'checkmk\agent\state' }
 $StateFile = Join-Path $StateDir 'windows_update_tracker.json'
+$ConfDir = if ($env:MK_CONFDIR) { $env:MK_CONFDIR } else { Join-Path $env:ProgramData 'checkmk\agent\config' }
+$ConfFile = Join-Path $ConfDir 'windows_update_tracker.cfg'
+
+# Optional config written by the Agent Bakery: search_timeout=<seconds>
+try {
+    if (Test-Path -LiteralPath $ConfFile) {
+        foreach ($line in (Get-Content -LiteralPath $ConfFile)) {
+            if ($line -match '^\s*search_timeout\s*=\s*(\d+)\s*$') {
+                $SearchTimeout = [Math]::Max(30, [int]$Matches[1])
+            }
+        }
+    }
+} catch { }
 
 # Update classification category IDs are language independent (names are localized).
 $ClassificationIds = @{
@@ -166,6 +186,75 @@ function Get-UpdateSource {
     return 'unknown'
 }
 
+# Callback for IUpdateSearcher.BeginSearch. It does nothing; the plugin polls the job.
+$CallbackSource = @'
+using System;
+using System.Runtime.InteropServices;
+namespace WindowsUpdateTracker {
+    [ComImport, Guid("88AEE058-D4B0-4725-A2F1-814A67AE964C"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface ISearchCompletedCallback {
+        void Invoke([MarshalAs(UnmanagedType.IUnknown)] object searchJob, [MarshalAs(UnmanagedType.IUnknown)] object callbackArgs);
+    }
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public class SearchCompleted : ISearchCompletedCallback {
+        public void Invoke(object searchJob, object callbackArgs) { }
+    }
+}
+'@
+
+function Invoke-UpdateSearch {
+    # Search with a time limit. On timeout the search is aborted in the Windows Update
+    # service (RequestAbort), so it stops asking the servicing stack (TiWorker).
+    # Only our search job is aborted, nothing else that TiWorker is doing.
+    param($Searcher, [string]$Criteria, [int]$Timeout)
+    $callback = $null
+    try {
+        if (-not ('WindowsUpdateTracker.SearchCompleted' -as [type])) { Add-Type -TypeDefinition $CallbackSource -Language CSharp }
+        $callback = New-Object WindowsUpdateTracker.SearchCompleted
+    } catch {
+        # No C# compiler (e.g. constrained language mode): search without time limit
+        $script:meta.search_mode = 'sync'
+        return $Searcher.Search($Criteria)
+    }
+    $script:meta.search_mode = 'async'
+    $job = $Searcher.BeginSearch($Criteria, $callback, $null)
+    $thread = [System.Threading.Thread]::CurrentThread
+    $deadline = [DateTime]::UtcNow.AddSeconds($Timeout)
+    try {
+        # Thread.Join pumps COM messages (STA), Start-Sleep would not
+        while (-not $job.IsCompleted -and [DateTime]::UtcNow -lt $deadline) { [void]$thread.Join(500) }
+        if (-not $job.IsCompleted) {
+            $script:meta.search_aborted = $true
+            try { $job.RequestAbort() } catch { }
+            $wait = [DateTime]::UtcNow.AddSeconds(15)
+            while (-not $job.IsCompleted -and [DateTime]::UtcNow -lt $wait) { [void]$thread.Join(500) }
+            throw "Windows Update search aborted after $Timeout s (search timeout)"
+        }
+        return $Searcher.EndSearch($job)
+    } finally {
+        try { $job.CleanUp() } catch { }
+    }
+}
+
+function Get-TiWorkerStatus {
+    # Windows Modules Installer Worker: runs while the servicing stack (CBS) is busy
+    try {
+        $procs = @(Get-Process -Name TiWorker -ErrorAction SilentlyContinue)
+        if ($procs.Count -eq 0) { return @{ running = $false } }
+        $p = $procs | Sort-Object StartTime | Select-Object -First 1
+        $cpu = 0.0
+        foreach ($x in $procs) { try { $cpu += $x.TotalProcessorTime.TotalSeconds } catch { } }
+        return @{
+            running     = $true
+            processes   = $procs.Count
+            started     = (ConvertTo-Epoch $p.StartTime)
+            cpu_seconds = [int64]$cpu
+        }
+    } catch {
+        return $null
+    }
+}
+
 # ---------------------------------------------------------------------------
 $now = Get-Now
 $state = Read-State
@@ -181,6 +270,12 @@ $meta = @{
     hresult        = $null
     source         = (Get-UpdateSource)
     wu_start_type  = $null
+    search_timeout = $SearchTimeout
+    search_mode    = $null
+    search_aborted = $false
+    tiworker       = $null
+    skipped_updates = 0
+    skipped_history = 0
 }
 try { $meta.wu_start_type = [string](Get-Service -Name wuauserv).StartType } catch { }
 
@@ -190,31 +285,36 @@ try {
     $session = New-Object -ComObject Microsoft.Update.Session
     $session.ClientApplicationID = 'checkmk windows_update_tracker'
     $searcher = $session.CreateUpdateSearcher()
-    $result = $searcher.Search('IsInstalled=0 and IsHidden=0')
+    $result = Invoke-UpdateSearch $searcher 'IsInstalled=0 and IsHidden=0' $SearchTimeout
 
     $seenIds = @{}
     foreach ($u in $result.Updates) {
-        $id = [string]$u.Identity.UpdateID
-        $seenIds[$id] = $true
-        if (-not $state.first_seen.ContainsKey($id)) { $state.first_seen[$id] = $now }
-        $cls = Get-Classification $u.Categories
-        $title = [string]$u.Title
-        $severity = ''
-        try { if ($u.MsrcSeverity) { $severity = ([string]$u.MsrcSeverity).ToLower() } } catch { }
-        $pending += @{
-            type                = 'pending'
-            id                  = $id
-            kb                  = (Get-KbList $u $title)
-            title               = $title
-            classification      = $cls[0]
-            classification_name = $cls[1]
-            severity            = $severity
-            published           = (ConvertTo-Epoch $u.LastDeploymentChangeTime)
-            first_seen          = $state.first_seen[$id]
-            downloaded          = [bool]$u.IsDownloaded
-            mandatory           = [bool]$u.IsMandatory
-            auto_select         = [bool]$u.AutoSelectOnWebSites
-            browse_only         = [bool]$u.BrowseOnly
+        # One broken update must not cost the whole list: skip it and count it
+        try {
+            $id = [string]$u.Identity.UpdateID
+            $seenIds[$id] = $true
+            if (-not $state.first_seen.ContainsKey($id)) { $state.first_seen[$id] = $now }
+            $cls = Get-Classification $u.Categories
+            $title = [string]$u.Title
+            $severity = ''
+            try { if ($u.MsrcSeverity) { $severity = ([string]$u.MsrcSeverity).ToLower() } } catch { }
+            $pending += @{
+                type                = 'pending'
+                id                  = $id
+                kb                  = (Get-KbList $u $title)
+                title               = $title
+                classification      = $cls[0]
+                classification_name = $cls[1]
+                severity            = $severity
+                published           = (ConvertTo-Epoch $u.LastDeploymentChangeTime)
+                first_seen          = $state.first_seen[$id]
+                downloaded          = [bool]$u.IsDownloaded
+                mandatory           = [bool]$u.IsMandatory
+                auto_select         = [bool]$u.AutoSelectOnWebSites
+                browse_only         = [bool]$u.BrowseOnly
+            }
+        } catch {
+            $meta.skipped_updates++
         }
     }
     # Forget updates that are no longer pending
@@ -226,7 +326,10 @@ try {
     $state.last_pending = $pending
 } catch {
     $meta.error = [string]$_.Exception.Message
-    try { $meta.hresult = '0x{0:X8}' -f $_.Exception.HResult } catch { }
+    if (-not $meta.search_aborted) {
+        try { $meta.hresult = '0x{0:X8}' -f $_.Exception.HResult } catch { }
+    }
+    $meta.tiworker = Get-TiWorkerStatus
     # Re-report the last successful result so the pending list does not drop to zero
     $pending = @()
     foreach ($p in $state.last_pending) {
@@ -268,21 +371,25 @@ try {
         $limit = [Math]::Min($count, $HistoryMaxEntries)
         $minEpoch = $now - ($HistoryDays * 86400)
         foreach ($e in $hs.QueryHistory(0, $limit)) {
-            $date = ConvertTo-Epoch $e.Date -AssumeUtc
-            if ($null -eq $date -or $date -lt $minEpoch) { continue }
-            if ($e.Operation -ne 1) { continue }   # 1 = installation, 2 = uninstallation
-            $title = [string]$e.Title
-            $cls = @('other', '')
-            try { $cls = Get-Classification $e.Categories } catch { }
-            $history += @{
-                type           = 'history'
-                id             = [string]$e.UpdateIdentity.UpdateID
-                kb             = (Get-KbList $null $title)
-                title          = $title
-                classification = $cls[0]
-                date           = $date
-                result         = $ResultCodes[[int]$e.ResultCode]
-                hresult        = ('0x{0:X8}' -f $e.HResult)
+            try {
+                $date = ConvertTo-Epoch $e.Date -AssumeUtc
+                if ($null -eq $date -or $date -lt $minEpoch) { continue }
+                if ($e.Operation -ne 1) { continue }   # 1 = installation, 2 = uninstallation
+                $title = [string]$e.Title
+                $cls = @('other', '')
+                try { $cls = Get-Classification $e.Categories } catch { }
+                $history += @{
+                    type           = 'history'
+                    id             = [string]$e.UpdateIdentity.UpdateID
+                    kb             = (Get-KbList $null $title)
+                    title          = $title
+                    classification = $cls[0]
+                    date           = $date
+                    result         = $ResultCodes[[int]$e.ResultCode]
+                    hresult        = ('0x{0:X8}' -f $e.HResult)
+                }
+            } catch {
+                $meta.skipped_history++
             }
         }
     }

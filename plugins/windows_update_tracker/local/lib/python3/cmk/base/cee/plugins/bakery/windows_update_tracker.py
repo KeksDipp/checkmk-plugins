@@ -11,7 +11,7 @@ Configured via the agent rule "Windows Update Tracker (Windows)".
 from pathlib import Path
 from typing import TypedDict
 
-from .bakery_api.v1 import OS, FileGenerator, Plugin, register
+from .bakery_api.v1 import OS, FileGenerator, Plugin, PluginConfig, register
 
 
 class WindowsUpdateTrackerConfig(TypedDict, total=False):
@@ -23,12 +23,21 @@ class WindowsUpdateTrackerConfig(TypedDict, total=False):
 def get_windows_update_tracker_files(conf: WindowsUpdateTrackerConfig) -> FileGenerator:
     if not conf.get("deploy", True):
         return
+    timeout = int(conf.get("timeout", 600))
     yield Plugin(
         base_os=OS.WINDOWS,
         source=Path("windows_update_tracker.ps1"),
         interval=int(conf.get("interval", 4 * 3600)),
         asynchronous=True,
-        timeout=int(conf.get("timeout", 600)),
+        timeout=timeout,
+    )
+    # The plugin aborts its own Windows Update search before the agent kills it, so the
+    # search does not keep running in the Windows Update service (agent plugin >= 1.0.1).
+    yield PluginConfig(
+        base_os=OS.WINDOWS,
+        lines=[f"search_timeout={max(30, int(timeout * 0.8))}"],
+        target=Path("windows_update_tracker.cfg"),
+        include_header=True,
     )
 
 

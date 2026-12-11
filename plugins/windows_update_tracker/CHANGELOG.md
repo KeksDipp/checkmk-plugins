@@ -1,5 +1,21 @@
 # Changelog – windows_update_tracker
 
+## 1.0.1 – 2026-12-11
+
+- Agent plugin 1.0.1: the Windows Update search has its own time limit and is really
+  aborted in the Windows Update service when it is reached. Before, the agent only killed
+  PowerShell and the search kept the servicing stack (TiWorker) busy, on hosts with a
+  damaged component store in an endless loop. Only the plugin's own search is aborted.
+- The search timeout is 80 % of the agent timeout. The Agent Bakery writes it to
+  `windows_update_tracker.cfg`; without the file 480 s are used.
+- If the search fails or is aborted, the summary shows whether TiWorker is running, since
+  when and how much CPU time it has used.
+- Frequent error codes are explained (e.g. 0x80073712 corrupted component store, with a
+  DISM hint), also for failed installations.
+- An update or history entry that cannot be read is skipped and counted instead of
+  failing the whole search or history.
+- The checks stay compatible with older agent plugins (1.0.0-beta.3 and later).
+
 ## 1.0.0 – 2026-11-20
 
 First stable release.

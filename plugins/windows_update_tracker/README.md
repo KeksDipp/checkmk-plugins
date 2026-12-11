@@ -70,6 +70,8 @@ or via *Setup → Extension packages* (commercial editions).
 
 Create a rule **Setup → Agents → Agent rules → Windows Update Tracker (Windows)**, set the
 interval (default 4 h) and timeout (default 600 s), then bake and deploy the agents.
+The bakery also writes `windows_update_tracker.cfg` with the search timeout (80 % of the
+agent timeout), see [Search timeout](#search-timeout).
 
 ### 2b. Agent plugin – manual (all editions)
 
@@ -98,6 +100,8 @@ interval (default 4 h) and timeout (default 600 s), then bake and deploy the age
    the `*.*` wildcard entries** – the agent uses the first matching pattern, so an entry below
    `$CUSTOM_PLUGINS_PATH$\*.*` is silently ignored (the plugin then runs synchronously with a
    30 s timeout). Check the effective config with `check_mk_agent.exe showconfig plugins`.
+   The plugin aborts its own update search after 480 s. With an agent timeout below 600 s,
+   lower this value, see [Search timeout](#search-timeout).
 3. Restart the agent: `net stop checkmkservice && net start checkmkservice`
 4. Run a service discovery for the host in Checkmk.
 
@@ -108,6 +112,32 @@ To test the plugin by hand, run it in an elevated PowerShell:
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\checkmk\agent\plugins\windows_update_tracker.ps1"
 ```
+
+### Search timeout
+
+Since 1.0.1 the plugin aborts its own Windows Update search before the agent timeout is
+reached. If the agent killed the plugin instead, the search would keep running in the
+Windows Update service and keep the servicing stack (TiWorker) busy; on hosts with a
+damaged component store this could end in an endless loop with high CPU load.
+
+Only the plugin's own search is aborted, never anything else TiWorker is doing (e.g. an
+installation). The service then goes WARN (rule option *State if the update search fails*), shows
+the last known pending updates and, if TiWorker is running, since when and how much CPU
+time it has used.
+
+The search timeout is read from `C:\ProgramData\checkmk\agent\config\windows_update_tracker.cfg`:
+
+```
+search_timeout=480
+```
+
+The Agent Bakery writes this file (80 % of the agent timeout). Without the file the plugin
+uses 480 s, which fits the recommended agent timeout of 600 s.
+
+### Updating
+
+The 1.0.1 checks work with the agent plugin of 1.0.0-beta.3 and later. Replace the
+PowerShell script on the hosts to get the search timeout (bakery: bake and deploy).
 
 ### Updating from a beta
 

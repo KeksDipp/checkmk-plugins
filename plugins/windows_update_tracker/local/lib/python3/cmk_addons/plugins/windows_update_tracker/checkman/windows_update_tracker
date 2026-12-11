@@ -15,7 +15,15 @@ description:
  Definition updates, MSRT and optional updates are filtered by default.
 
  The service also goes {WARN} if the update search fails or is older than
- 2 days ({CRIT} after 7 days).
+ 2 days ({CRIT} after 7 days). Known error codes are explained, e.g. a
+ corrupted component store (fix with DISM /RestoreHealth and sfc /scannow).
+
+ The agent plugin aborts its own search after a search timeout (80 % of the
+ agent timeout, default 480 s), so a hanging search does not keep the
+ servicing stack busy. The service then shows the last known updates and,
+ if the Windows Modules Installer Worker (TiWorker) is running, since when
+ and how much CPU time it has used. Updates that cannot be read are skipped
+ and counted.
 
 discovery:
  One service is created if the agent plugin output is present.
